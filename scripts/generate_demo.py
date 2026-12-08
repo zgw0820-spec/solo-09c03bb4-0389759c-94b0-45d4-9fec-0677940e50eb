@@ -20,6 +20,11 @@ The script writes:
   <outdir>/incoming.wal               full valid WAL incl. uncommitted frame
   <outdir>/incoming.truncated.wal     valid prefix, tail cut mid-frame
   <outdir>/incoming.corrupt.wal       trailing frame checksum byte flipped
+  <outdir>/migration.db               auto_vacuum=FULL backup (root migrates)
+  <outdir>/migration.wal              WAL round with DROP migration, old-page
+                                      reuse and post-migration edits
+  <outdir>/migration.truncated.wal    WAL cut inside the migration transaction
+  <outdir>/migration.corrupt.wal      WAL frame corrupted mid-migration
   <outdir>/expected.json              deterministic expected values
 """
 
@@ -36,7 +41,14 @@ from pathlib import Path
 # Allow both ``python -m scripts.generate_demo`` and direct execution.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from scripts.wal_fixtures import corrupt_trailing_frame, truncate_after_last_commit
+from app.wal import parse_wal
+from scripts.migration_fixtures import build_migration_scenario
+from scripts.wal_fixtures import (
+    corrupt_frame,
+    corrupt_trailing_frame,
+    truncate_after_frame,
+    truncate_after_last_commit,
+)
 
 TABLE_DDL = (
     "CREATE TABLE meter ("
@@ -125,10 +137,59 @@ def build(outdir: Path) -> dict:
             "incoming.corrupt.wal": "trailing frame checksum corrupted",
         },
     }
-    (outdir / "expected.json").write_text(
-        json.dumps(expected, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
     return expected
+
+
+def build_migration(outdir: Path) -> dict:
+    """Real auto_vacuum=FULL root-page migration fixtures.
+
+    Uses the shared scenario builder (also used by the test-suite), then adds
+    WAL variants damaged *inside* the migration transaction.
+    """
+    work = outdir / "_migration_work"
+    if work.exists():
+        shutil.rmtree(work)
+    scenario = build_migration_scenario(work)
+
+    backup = outdir / "migration.db"
+    shutil.copyfile(scenario.backup_path, backup)
+    full_wal = outdir / "migration.wal"
+    shutil.copyfile(scenario.wal_path, full_wal)
+
+    blob = full_wal.read_bytes()
+    parsed = parse_wal(blob)
+    commits = parsed.commit_frames
+    # commits[1] is the migration transaction (DROP of the junk tables);
+    # cut/corrupt the WAL halfway between txn 1's commit and that commit.
+    mid_frame = (commits[0] + 1 + commits[1]) // 2
+    (outdir / "migration.truncated.wal").write_bytes(
+        truncate_after_frame(blob, keep_frames=mid_frame)
+    )
+    (outdir / "migration.corrupt.wal").write_bytes(corrupt_frame(blob, mid_frame))
+
+    shutil.rmtree(work)
+    return {
+        "meter_no": scenario.target_meter,
+        "root_page_in_backup": scenario.root_before,
+        "root_page_after_drop": scenario.root_after,
+        "old_root_reused_by": scenario.reused_table,
+        "expected_history": [
+            {"old": old, "new": new} for old, new in scenario.expected_pairs
+        ],
+        "migration_transaction": (
+            f"commit frame {commits[1]} (DROP junk tables) must NOT appear "
+            "in the history"
+        ),
+        "reuse_transaction": (
+            f"commit frame {commits[3]} (impostor row on vacated page "
+            f"{scenario.root_before}) must NOT appear in the history"
+        ),
+        "damaged_variants": (
+            "migration.truncated.wal / migration.corrupt.wal break the WAL "
+            f"inside the migration transaction; only commit frame {commits[0]} "
+            "remains verified, history stops at the 1.0 -> 100.0 change"
+        ),
+    }
 
 
 def main() -> None:
@@ -139,7 +200,12 @@ def main() -> None:
         help="output directory for the fixtures",
     )
     args = parser.parse_args()
-    expected = build(Path(args.out))
+    outdir = Path(args.out)
+    expected = build(outdir)
+    expected["root_page_migration"] = build_migration(outdir)
+    (outdir / "expected.json").write_text(
+        json.dumps(expected, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
     print(json.dumps({"generated": args.out, **expected}, ensure_ascii=False, indent=2))
 
 

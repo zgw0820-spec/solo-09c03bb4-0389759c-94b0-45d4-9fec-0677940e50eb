@@ -166,3 +166,54 @@ def test_originals_remain_byte_identical(client, fixtures):
     assert dataset.backup_path.read_bytes() == db_before
     assert dataset.wal_path.read_bytes() == wal_before
     assert not dataset.backup_path.with_name("backup.db-wal").exists()
+
+
+def test_root_migration_scenario_end_to_end(client, tmp_path):
+    """API-level: history follows the table across an auto_vacuum root-page
+    migration; migration/reuse commits produce no entries."""
+    from scripts.migration_fixtures import build_migration_scenario
+
+    scenario = build_migration_scenario(tmp_path / "migration")
+    dataset_id = _upload(client, scenario.backup_path, scenario.wal_path).json()[
+        "dataset_id"
+    ]
+    payload = client.get(
+        f"/api/datasets/{dataset_id}/history",
+        params={"meter_no": scenario.target_meter},
+    ).json()
+    assert payload["baseline"] == {"multiplier": 1}
+    pairs = [(c["old"]["multiplier"], c["new"]["multiplier"]) for c in payload["changes"]]
+    assert pairs == [(1.0, 100.0), (100.0, 200.0), (200.0, 300.0)]
+    assert payload["wal"]["intact"] is True
+    assert len(payload["commit_frames"]) == 5
+    # Migration (txn 2) and old-page reuse (txn 4) commits are absent.
+    changed_frames = {c["commit_frame"] for c in payload["changes"]}
+    assert payload["commit_frames"][1] not in changed_frames
+    assert payload["commit_frames"][3] not in changed_frames
+
+
+def test_migration_wal_truncated_mid_migration_via_api(client, tmp_path):
+    """API-level: WAL truncated inside the migration transaction still
+    returns the verified prefix and the last verified commit frame."""
+    from scripts.migration_fixtures import build_migration_scenario
+    from scripts.wal_fixtures import truncate_after_frame
+    from app.wal import parse_wal
+
+    scenario = build_migration_scenario(tmp_path / "migration")
+    blob = scenario.wal_path.read_bytes()
+    commits = parse_wal(blob).commit_frames
+    mid = (commits[0] + 1 + commits[1]) // 2
+    truncated = tmp_path / "mid-truncated.wal"
+    truncated.write_bytes(truncate_after_frame(blob, keep_frames=mid))
+
+    dataset_id = _upload(client, scenario.backup_path, truncated).json()["dataset_id"]
+    payload = client.get(
+        f"/api/datasets/{dataset_id}/history",
+        params={"meter_no": scenario.target_meter},
+    ).json()
+    wal = payload["wal"]
+    assert wal["intact"] is False
+    assert wal["error_kind"] == "truncated"
+    assert wal["last_verified_commit_frame"] == commits[0]
+    pairs = [(c["old"]["multiplier"], c["new"]["multiplier"]) for c in payload["changes"]]
+    assert pairs == [(1.0, 100.0)]

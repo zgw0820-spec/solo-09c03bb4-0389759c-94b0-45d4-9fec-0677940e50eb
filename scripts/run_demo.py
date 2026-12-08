@@ -8,6 +8,10 @@ history returned by the service:
 2. intact WAL        - delete of M-3003 and insert of M-4004 (missing sides)
 3. truncated WAL     - only the contiguous valid prefix, last verified commit
 4. checksum-corrupt WAL tail - same prefix rule, corruption explicitly marked
+5. auto_vacuum root-page migration - history follows the table to its new
+   root page; the DROP migration and the old-page reuse add no entries
+6. WAL truncated inside the migration transaction - verified prefix only
+7. WAL corrupted inside the migration transaction - verified prefix only
 """
 
 from __future__ import annotations
@@ -148,6 +152,63 @@ def main() -> None:
         f"/api/datasets/{corrupt['dataset_id']}/history?meter_no=M-1001",
     )
     _print_history("CASE 4: WAL trailing frame checksum corrupted", corrupt_history)
+
+    # Cases 5-7: real auto_vacuum=FULL root-page migration.  Fixture facts
+    # (recorded in expected.json): the meter root page moved when the junk
+    # tables were dropped, and the vacated page was recycled by another table
+    # holding an impostor 'M-1001' row.
+    migration_meta = {}
+    expected_json = fixtures / "expected.json"
+    if expected_json.exists():
+        migration_meta = json.loads(expected_json.read_text(encoding="utf-8"))[
+            "root_page_migration"
+        ]
+        print(
+            "\nmigration fixture facts: root page "
+            f"{migration_meta['root_page_in_backup']} -> "
+            f"{migration_meta['root_page_after_drop']} on DROP; vacated page "
+            f"reused by table {migration_meta['old_root_reused_by']!r}"
+        )
+    migration_backup = fixtures / "migration.db"
+
+    migrated = call(
+        args.base_url, "POST", "/api/datasets",
+        {"backup": migration_backup, "wal": fixtures / "migration.wal"},
+    )
+    migration_history = call(
+        args.base_url, "GET",
+        f"/api/datasets/{migrated['dataset_id']}/history?meter_no=M-1001",
+    )
+    _print_history(
+        "CASE 5: auto_vacuum root-page migration + old-page reuse (intact WAL)",
+        migration_history,
+    )
+
+    mid_truncated = call(
+        args.base_url, "POST", "/api/datasets",
+        {"backup": migration_backup, "wal": fixtures / "migration.truncated.wal"},
+    )
+    mid_truncated_history = call(
+        args.base_url, "GET",
+        f"/api/datasets/{mid_truncated['dataset_id']}/history?meter_no=M-1001",
+    )
+    _print_history(
+        "CASE 6: WAL truncated inside the migration transaction",
+        mid_truncated_history,
+    )
+
+    mid_corrupt = call(
+        args.base_url, "POST", "/api/datasets",
+        {"backup": migration_backup, "wal": fixtures / "migration.corrupt.wal"},
+    )
+    mid_corrupt_history = call(
+        args.base_url, "GET",
+        f"/api/datasets/{mid_corrupt['dataset_id']}/history?meter_no=M-1001",
+    )
+    _print_history(
+        "CASE 7: WAL corrupted inside the migration transaction",
+        mid_corrupt_history,
+    )
 
     print("\nAll demo requests completed.")
 

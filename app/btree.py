@@ -10,9 +10,17 @@ hand:
   untouched backup file;
 * :func:`find_row` walks the table's interior/leaf b-tree and decodes the
   record for one key;
-* :class:`HistoryAnalyzer` walks validated frames in order, re-reads the row
-  at every commit boundary and emits one entry per transaction that actually
-  changed the row's existence or multiplier value.
+* :func:`read_table_entry` walks ``sqlite_master`` (rooted at page 1) through
+  the same overlay, so the table's *current* root page can be resolved at any
+  commit boundary — with ``auto_vacuum=FULL`` a ``DROP TABLE`` of some other
+  table relocates the rate table's root page without changing its definition;
+* :class:`HistoryAnalyzer` walks validated frames in order, re-resolves the
+  table's root page and re-reads the row at every commit boundary, and emits
+  one entry per transaction that actually changed the row's existence or
+  multiplier value.  A root-page migration (or reuse of the vacated page by
+  another table) leaves the row bytes untouched, so it emits nothing by
+  itself; a transaction that both migrates the root and edits the row is
+  compared pre/post commit and yields a single entry.
 """
 
 from __future__ import annotations
@@ -169,6 +177,10 @@ class PageStore:
 @dataclass
 class TableInfo:
     table_name: str
+    # Root page as recorded in the *backup's* sqlite_master.  Only a
+    # starting-point view: with auto_vacuum the root can migrate inside the
+    # WAL round, so the analyzer re-resolves it per commit boundary via
+    # read_table_entry() instead of trusting this value.
     root_page: int
     column_index: dict[str, int]
     # Columns declared INTEGER PRIMARY KEY are stored as the rowid, not in the
@@ -282,13 +294,18 @@ def _iter_leaf_rows(store: PageStore, root_page: int):
             raise BTreeError(f"cycle in b-tree at page {page_no}")
         seen.add(page_no)
         page = store.read_page(page_no)
-        page_type = page[0]
+        # Page 1 carries the 100-byte database header, so its b-tree header
+        # starts at offset 100; every other page starts its b-tree header at
+        # offset 0.  Cell pointers themselves are absolute page offsets in
+        # both cases and need no adjustment.
+        base = 100 if page_no == 1 else 0
+        page_type = page[base]
         if page_type == BTREE_LEAF_TABLE:
-            cell_count = struct.unpack(">H", page[3:5])[0]
+            cell_count = struct.unpack(">H", page[base + 3 : base + 5])[0]
             # The cell pointer array starts immediately after the 8-byte
-            # leaf header; page[8] (header length) marks where content begins.
+            # leaf header; the header-size byte marks where content begins.
             pointers = [
-                struct.unpack(">H", page[8 + 2 * i : 10 + 2 * i])[0]
+                struct.unpack(">H", page[base + 8 + 2 * i : base + 10 + 2 * i])[0]
                 for i in range(cell_count)
             ]
             for cell_offset in pointers:
@@ -316,12 +333,12 @@ def _iter_leaf_rows(store: PageStore, root_page: int):
                 )
                 yield rowid, _decode_record(reader, serials)
         elif page_type == BTREE_INTERIOR_TABLE:
-            cell_count = struct.unpack(">H", page[3:5])[0]
-            right_most = struct.unpack(">I", page[8:12])[0]
+            cell_count = struct.unpack(">H", page[base + 3 : base + 5])[0]
+            right_most = struct.unpack(">I", page[base + 8 : base + 12])[0]
             children = [right_most]
             for i in range(cell_count):
                 ptr = struct.unpack(
-                    ">H", page[12 + 2 * i : 14 + 2 * i]
+                    ">H", page[base + 12 + 2 * i : base + 14 + 2 * i]
                 )[0]
                 children.append(struct.unpack(">I", page[ptr : ptr + 4])[0])
             stack.extend(reversed(children))
@@ -350,6 +367,37 @@ def find_row(
                 return values
         elif key_column < len(values) and values[key_column] == key_value:
             return values
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# sqlite_master resolution through the WAL overlay
+# --------------------------------------------------------------------------- #
+#: sqlite_master is always rooted at page 1.
+SQLITE_MASTER_ROOT_PAGE = 1
+
+
+def read_table_entry(store: PageStore, table_name: str) -> tuple[int, str | None] | None:
+    """Return ``(root_page, create_sql)`` for ``table_name`` as seen through
+    the current overlay, or ``None`` when the table is absent.
+
+    With ``auto_vacuum=FULL`` SQLite relocates pages on commit — most notably
+    when a ``DROP TABLE`` frees pages below the table's root — and records the
+    new location in ``sqlite_master.rootpage``.  Reading the entry through the
+    WAL overlay (instead of trusting the backup's copy) is what keeps the
+    history query attached to the real table after such a migration.
+    """
+    for _rowid, values in _iter_leaf_rows(store, SQLITE_MASTER_ROOT_PAGE):
+        # sqlite_master row layout: type, name, tbl_name, rootpage, sql.
+        if len(values) < 5:
+            continue
+        obj_type, name, _tbl_name, root_page, sql = values[:5]
+        if obj_type == "table" and name == table_name:
+            if not isinstance(root_page, int) or root_page < 1:
+                raise BTreeError(
+                    f"table {table_name!r} has invalid root page {root_page!r}"
+                )
+            return root_page, sql if isinstance(sql, str) else None
     return None
 
 
@@ -450,10 +498,12 @@ class HistoryAnalyzer:
             previous = self._row_state(store)
             result.baseline = previous
 
-            # Re-read the target row at every commit boundary.  The WAL holds
-            # only one round of transactions, so commit counts are small; this
-            # also guarantees correctness when a transaction moves the row to
-            # a newly allocated page that was not part of the table before.
+            # Re-resolve the table's root page and re-read the target row at
+            # every commit boundary.  The WAL holds only one round of
+            # transactions, so commit counts are small; this also guarantees
+            # correctness when a transaction moves the row to a newly
+            # allocated page, or when auto_vacuum relocates the table's root
+            # page (DROP TABLE of a neighbour) without touching the row.
             for frame in wal.frames:
                 store.apply_frame(frame)
                 if not frame.is_commit:
@@ -481,11 +531,25 @@ class HistoryAnalyzer:
         return result
 
     def _row_state(self, store: PageStore) -> RowState:
+        # Resolve the table's root page from sqlite_master *as of this commit
+        # boundary*.  A pinned root page (e.g. the backup's copy) breaks twice
+        # under auto_vacuum page relocation:
+        #   * after the root migrates, the stale page keeps old bytes (or
+        #     becomes a zeroed freelist page), so later edits are missed;
+        #   * once another table reuses the vacated page, its rows can be
+        #     mistaken for meter rows — a false change report.
+        entry = read_table_entry(store, self._table_info.table_name)
+        if entry is None:
+            raise BTreeError(
+                f"table {self._table_info.table_name!r} not found in "
+                "sqlite_master at this commit boundary (dropped in WAL?)"
+            )
+        root_page, _create_sql = entry
         row = None
         for candidate in self._key_candidates():
             row = find_row(
                 store,
-                self._table_info.root_page,
+                root_page,
                 self._key_column,
                 candidate,
                 rowid_alias=self._key_is_rowid,

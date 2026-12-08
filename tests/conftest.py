@@ -96,5 +96,13 @@ def built_dataset(tmp_work):
 
 
 @pytest.fixture()
+def migration_dataset(tmp_work):
+    """Real auto_vacuum root-page migration + old-page reuse scenario."""
+    from scripts.migration_fixtures import build_migration_scenario
+
+    return build_migration_scenario(tmp_work / "migration")
+
+
+@pytest.fixture()
 def store(tmp_path):
     return DatasetStore(tmp_path / "data")
